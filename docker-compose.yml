@@ -1,0 +1,171 @@
+version: '3.9'
+
+networks:
+  azuresail-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+    driver: local
+  traefik_acme:
+    driver: local
+
+services:
+  traefik:
+    image: traefik:v3.0
+    container_name: azuresail-traefik
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - azuresail-network
+    ports:
+      - "80:80"
+      - "443:443"
+      - "8080:8080"
+    environment:
+      - CF_API_EMAIL=${CF_API_EMAIL:-}
+      - CF_API_KEY=${CF_API_KEY:-}
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - traefik_acme:/acme.json
+    command:
+      - "--global.checkNewVersion=false"
+      - "--global.sendAnonymousUsage=false"
+      - "--api=true"
+      - "--api.insecure=true"
+      - "--api.dashboard=true"
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.websecure.address=:443"
+      - "--entrypoints.web.http.redirections.entrypoint.regex=^http://(.*)$$"
+      - "--entrypoints.web.http.redirections.entrypoint.replacement=https://$${1}"
+      - "--entrypoints.web.http.redirections.entrypoint.permanent=true"
+      - "--providers.docker=true"
+      - "--providers.docker.endpoint=unix:///var/run/docker.sock"
+      - "--providers.docker.exposedbydefault=false"
+      - "--providers.docker.network=azuresail-network"
+      - "--certificatesresolvers.letsencrypt.acme.tlschallenge=true"
+      - "--certificatesresolvers.letsencrypt.acme.email=${ACME_EMAIL:-admin@azuresail.com}"
+      - "--certificatesresolvers.letsencrypt.acme.storage=/acme.json"
+      - "--certificatesresolvers.letsencrypt.acme.caserver=${ACME_CASERVER:-https://acme-v02.api.letsencrypt.org/directory}"
+      - "--log.level=${TRAEFIK_LOG_LEVEL:-INFO}"
+      - "--accesslog=true"
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.dashboard.rule=Host(`traefik.azuresail.com`)"
+      - "traefik.http.routers.dashboard.service=api@internal"
+      - "traefik.http.routers.dashboard.entrypoints=websecure"
+      - "traefik.http.routers.dashboard.tls.certresolver=letsencrypt"
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: azuresail-postgres
+    restart: unless-stopped
+    networks:
+      - azuresail-network
+    environment:
+      POSTGRES_USER: ${DB_USER:-azuresail}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-changeme}
+      POSTGRES_DB: ${DB_NAME:-azuresail}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - /etc/localtime:/etc/localtime:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-azuresail} -d ${DB_NAME:-azuresail}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  db-migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: azuresail-db-migrate
+    restart: on-failure
+    networks:
+      - azuresail-network
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${DB_USER:-azuresail}:${DB_PASSWORD:-changeme}@postgres:5432/${DB_NAME:-azuresail}
+      SQLALCHEMY_DATABASE_URL: postgresql://${DB_USER:-azuresail}:${DB_PASSWORD:-changeme}@postgres:5432/${DB_NAME:-azuresail}
+    volumes:
+      - ./backend:/app
+      - /etc/localtime:/etc/localtime:ro
+    command: alembic upgrade head
+    depends_on:
+      postgres:
+        condition: service_healthy
+    profiles:
+      - migrate
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: azuresail-backend
+    restart: unless-stopped
+    networks:
+      - azuresail-network
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${DB_USER:-azuresail}:${DB_PASSWORD:-changeme}@postgres:5432/${DB_NAME:-azuresail}
+      SQLALCHEMY_DATABASE_URL: postgresql://${DB_USER:-azuresail}:${DB_PASSWORD:-changeme}@postgres:5432/${DB_NAME:-azuresail}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      SECRET_KEY: ${SECRET_KEY:-your-secret-key-change-in-production}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://azuresail.com,https://www.azuresail.com,https://fleet.azuresail.com,https://booking.azuresail.com}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-api.azuresail.com}
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.backend.rule=Host(`api.azuresail.com`)"
+      - "traefik.http.routers.backend.entrypoints=web,websecure"
+      - "traefik.http.routers.backend.tls.certresolver=letsencrypt"
+      - "traefik.http.services.backend.loadbalancer.server.port=8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: azuresail-frontend
+    restart: unless-stopped
+    networks:
+      - azuresail-network
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-https://api.azuresail.com}
+      NODE_ENV: production
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.frontend-www.rule=Host(`www.azuresail.com`,`azuresail.com`)"
+      - "traefik.http.routers.frontend-www.entrypoints=web,websecure"
+      - "traefik.http.routers.frontend-www.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.frontend-fleet.rule=Host(`fleet.azuresail.com`)"
+      - "traefik.http.routers.frontend-fleet.entrypoints=web,websecure"
+      - "traefik.http.routers.frontend-fleet.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.frontend-booking.rule=Host(`booking.azuresail.com`)"
+      - "traefik.http.routers.frontend-booking.entrypoints=web,websecure"
+      - "traefik.http.routers.frontend-booking.tls.certresolver=letsencrypt"
+      - "traefik.http.services.frontend.loadbalancer.server.port=3000"
+      - "traefik.http.routers.frontend-www.service=frontend"
+      - "traefik.http.routers.frontend-fleet.service=frontend"
+      - "traefik.http.routers.frontend-booking.service=frontend"
+    depends_on:
+      - backend
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
